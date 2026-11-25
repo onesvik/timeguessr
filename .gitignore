@@ -43,6 +43,3 @@ next-env.d.ts
 # personal media and preset data (kept local, repo is public)
 /public/uploads/
 /public/presets/
-/anne.jpeg
-/public/anne.jpeg
-/public/unknown.jpeg

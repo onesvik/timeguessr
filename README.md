@@ -1,36 +1,43 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Timeguessr
 
-## Getting Started
+Multiplayer party game: everyone sees the same photo or video and guesses **where** (pin on a map) and **when** (year + month) it was taken. Closest guess wins the round. Built for 17. mai 2026.
 
-First, run the development server:
+## Setup
+
+Needs Node.js 20+.
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+The server prints two addresses:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+- `http://localhost:3000` — open this on the host machine.
+- `http://<your-ip>:3000` — players on the same WiFi open this on their phones.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+For a faster production build: `npm run build && npm start`.
 
-## Learn More
+## How to play
 
-To learn more about Next.js, take a look at the following resources:
+1. **Host** opens `/admin` and clicks **Opprett rom**. A room code appears.
+2. **Players** open the network address, enter the room code and a name.
+3. Host adds rounds, either:
+   - **Last opp media** — upload photos/videos, then set the correct location, year and month for each, or
+   - **Forhåndsinnstilte pakker** — load a saved pack (see below).
+4. Host clicks **Start spill**. Each round, players drop a pin and pick a year and month.
+5. After each round everyone sees the right answer, their score and the leaderboard.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+### Scoring
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+| Part     | Max  | Rule                                         |
+| -------- | ---- | -------------------------------------------- |
+| Location | 5000 | Drops off with distance from the right spot  |
+| Year     | 2500 | Zero once you're 10+ years off               |
+| Month    | 500  | Full for exact month, half for one month off |
 
-## Deploy on Vercel
+## Preset packs
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Packs are reusable sets of media with answers. Make one in the admin panel under **Lag pakke**; it is saved to `public/presets/<slug>/` (files + `metadata.json`).
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+`public/presets/` and `public/uploads/` are gitignored so personal photos stay out of the repo. To share a pack, copy its folder to the other machine.

@@ -356,12 +356,9 @@ export default function GamePage() {
 
         {/* Tab content */}
         <div
-          className="flex-1 overflow-y-auto p-4 flex flex-col gap-3"
-          style={resultsTab === "leaderboard" ? {
-            backgroundImage: "url('/anne.jpeg')",
-            backgroundSize: "cover",
-            backgroundPosition: "center",
-          } : undefined}
+          className={`flex-1 overflow-y-auto p-4 flex flex-col gap-3 ${
+            resultsTab === "leaderboard" ? "bg-linear-to-br from-slate-900 via-indigo-950 to-slate-900" : ""
+          }`}
         >
           {resultsTab === "personal" ? (
             myResult ? (
