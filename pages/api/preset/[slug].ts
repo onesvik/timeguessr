@@ -1,43 +1,45 @@
-import type { NextApiRequest, NextApiResponse } from "next";
 import fs from "fs";
 import path from "path";
+import type { NextApiRequest, NextApiResponse } from "next";
+import type { MediaItem } from "@/lib/protocol";
+import { requireHost } from "@/server/auth";
+import { mediaKind, PRESETS_DIR, publicUrl, SLUG_RE } from "@/server/media";
 
-const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif"]);
-const VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".mkv"]);
+interface PackItem {
+  filename: string;
+  label?: string;
+  year: number | null;
+  month: number | null;
+  lat: number | null;
+  lng: number | null;
+}
 
 export default function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== "GET") return res.status(405).end();
+  if (!requireHost(req, res)) return;
 
-  const slug = req.query.slug as string;
-  const packDir = path.join(process.cwd(), "public", "presets", slug);
+  const slug = String(req.query.slug);
+  if (!SLUG_RE.test(slug)) return res.status(400).json({ error: "Ugyldig pakke" });
+  const packDir = path.join(PRESETS_DIR, slug);
   const metaPath = path.join(packDir, "metadata.json");
+  if (!fs.existsSync(metaPath)) return res.status(404).json({ error: "Fant ikke pakken" });
 
-  if (!fs.existsSync(metaPath)) return res.status(404).json({ error: "Pack not found" });
-
-  const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
-
-  const items = (meta.items as Array<{
-    filename: string;
-    year: number | null;
-    month: number | null;
-    lat: number | null;
-    lng: number | null;
-  }>)
-    .filter((item) => fs.existsSync(path.join(packDir, item.filename)))
-    .map((item) => {
-      const ext = path.extname(item.filename).toLowerCase();
-      const type = VIDEO_EXTS.has(ext) ? "video" : IMAGE_EXTS.has(ext) ? "image" : "image";
-      return {
-        id: `${slug}__${item.filename}`,
-        filename: item.filename,
-        url: `/presets/${slug}/${item.filename}`,
-        type,
-        correctLat: item.lat ?? null,
-        correctLng: item.lng ?? null,
-        correctYear: item.year ?? null,
-        correctMonth: item.month ?? null,
-      };
-    });
+  const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8")) as { name?: string; items?: PackItem[] };
+  const items: MediaItem[] = (meta.items ?? []).flatMap((item) => {
+    const file = path.join(packDir, path.basename(item.filename));
+    const kind = mediaKind(file);
+    if (!kind || !fs.existsSync(file)) return [];
+    return [{
+      id: `${slug}/${item.filename}`,
+      url: publicUrl(file),
+      label: item.label ?? item.filename,
+      type: kind,
+      lat: item.lat ?? null,
+      lng: item.lng ?? null,
+      year: item.year ?? null,
+      month: item.month ?? null,
+    }];
+  });
 
   res.json({ name: meta.name || slug, items });
 }

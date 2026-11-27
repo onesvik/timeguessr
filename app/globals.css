@@ -20,3 +20,38 @@ body {
 .page-transition {
   animation: fadeSlideIn 0.35s ease both;
 }
+
+/* Map pins (components/maps/pins.ts) */
+.tg-pin-wrap { position: relative; }
+
+.tg-pin,
+.tg-answer {
+  position: absolute;
+  border-radius: 9999px;
+  border: 3px solid #fff;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.5);
+}
+
+.tg-pin { width: 18px; height: 18px; left: -9px; top: -9px; }
+.tg-pin--me { width: 22px; height: 22px; left: -11px; top: -11px; outline: 3px solid rgb(15 23 42 / 0.6); }
+
+.tg-answer {
+  width: 26px; height: 26px; left: -13px; top: -13px;
+  background: radial-gradient(circle, #fff 0 25%, #16a34a 26%);
+}
+
+.tg-pin-label {
+  position: absolute;
+  top: 12px;
+  left: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  font: 600 11px/1.4 system-ui, sans-serif;
+  color: #fff;
+  background: rgb(15 23 42 / 0.85);
+  padding: 1px 6px;
+  border-radius: 6px;
+  pointer-events: none;
+}
+
+.tg-pin-label--answer { top: 16px; background: #16a34a; }

@@ -1,584 +1,352 @@
 "use client";
 
-import { useEffect, useState, useRef, useCallback } from "react";
-import { useParams, useRouter } from "next/navigation";
-import { io, Socket } from "socket.io-client";
+import { useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
+import { useParams, useRouter } from "next/navigation";
+import type { Socket } from "socket.io-client";
+import Countdown from "@/components/Countdown";
+import { MonthPicker, YearPicker } from "@/components/GuessInputs";
+import MyRound from "@/components/MyRound";
+import { FinalStandings, RoundStandings } from "@/components/Standings";
+import { playerColor } from "@/lib/colors";
+import { points } from "@/lib/format";
+import type { Guess, RoomState } from "@/lib/protocol";
+import { load, playerKey, remove, save, type PlayerSession } from "@/lib/storage";
+import { useRoom, useTicker } from "@/lib/useRoom";
 
-const GameMap = dynamic(() => import("@/components/GameMap"), { ssr: false });
+const PickMap = dynamic(() => import("@/components/maps/PickMap"), { ssr: false });
+const ResultMap = dynamic(() => import("@/components/maps/ResultMap"), { ssr: false });
 
-const MONTHS = [
-  "Jan","Feb","Mar","Apr","May","Jun",
-  "Jul","Aug","Sep","Oct","Nov","Dec",
-];
-
-interface RoundResultsPayload {
-  results: RoundResult[];
-  correctLat: number | null;
-  correctLng: number | null;
-  correctYear: number | null;
-  correctMonth: number | null;
-  isLastRound: boolean;
-}
-
-interface RoundResult {
-  playerId: string;
-  name: string;
-  totalScore: number;
-  roundScore: {
-    total: number;
-    locationScore: number;
-    yearScore: number;
-    monthScore: number;
-    distanceKm: number;
-    guessLat: number | null;
-    guessLng: number | null;
-    guessYear: number | null;
-    guessMonth: number | null;
-  };
-}
-
-type GameStatus = "lobby" | "countdown" | "round_active" | "round_results" | "finished" | "disconnected";
+type JoinReply = { ok: true; token: string; name: string } | { ok: false; error: string };
+type Room = ReturnType<typeof useRoom>;
 
 export default function GamePage() {
   const params = useParams<{ roomCode: string }>();
+  const code = (params?.roomCode ?? "").toUpperCase();
   const router = useRouter();
-  const roomCode = params?.roomCode ?? "";
+  const [joinError, setJoinError] = useState("");
 
-  const [socket, setSocket] = useState<Socket | null>(null);
-  const [playerName, setPlayerName] = useState("");
-  const [status, setStatus] = useState<GameStatus>("lobby");
+  const room = useRoom((socket: Socket) => {
+    const session = load<PlayerSession>(playerKey(code));
+    if (!session) return router.replace(`/?code=${code}`);
+    // The name lets the server re-create the player if it restarted and forgot the token.
+    socket.emit("player:join", { code, token: session.token, name: session.name }, (res: JoinReply) => {
+      if (!res.ok) return setJoinError(res.error);
+      setJoinError("");
+      save(playerKey(code), { token: res.token, name: res.name } satisfies PlayerSession);
+    });
+  });
+  const { state, connected, closed, kicked } = room;
 
-  // Round state
-  const [mediaUrl, setMediaUrl] = useState("");
-  const [mediaType, setMediaType] = useState<"image" | "video">("image");
-  const [roundIndex, setRoundIndex] = useState(0);
-  const [totalRounds, setTotalRounds] = useState(0);
-  const [timerSeconds, setTimerSeconds] = useState(0);
-  const [timeLeft, setTimeLeft] = useState(0);
+  function leave() {
+    room.emit("player:leave");
+    remove(playerKey(code));
+    router.push("/");
+  }
 
-  // Guess state
-  const [guessLat, setGuessLat] = useState<number | null>(null);
-  const [guessLng, setGuessLng] = useState<number | null>(null);
-  const [guessYear, setGuessYear] = useState<number>(new Date().getFullYear());
-  const [guessMonth, setGuessMonth] = useState<number>(1);
-  const [submitted, setSubmitted] = useState(false);
-  const [mapOpen, setMapOpen] = useState(false);
-
-  // Results state
-  const [lobbyPlayers, setLobbyPlayers] = useState<{ id: string; name: string }[]>([]);
-  const [roundResults, setRoundResults] = useState<RoundResult[]>([]);
-  const [correctLat, setCorrectLat] = useState<number | null>(null);
-  const [correctLng, setCorrectLng] = useState<number | null>(null);
-  const [correctYear, setCorrectYear] = useState<number | null>(null);
-  const [correctMonth, setCorrectMonth] = useState<number | null>(null);
-  const [myResult, setMyResult] = useState<RoundResult | null>(null);
-  const [isLastRound, setIsLastRound] = useState(false);
-
-  const [resultsTab, setResultsTab] = useState<"personal" | "leaderboard">("personal");
-  const [roundCountdown, setRoundCountdown] = useState(3);
-  const roundCountdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const socketRef = useRef<Socket | null>(null);
-  const roundResultsRef = useRef<RoundResult[]>([]);
-  const prevRankingsRef = useRef<Map<string, number>>(new Map());
-
-  const clearTimer = useCallback(() => {
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => {
-    const storedName = sessionStorage.getItem("playerName") || "";
-    setPlayerName(storedName);
-
-    const s = io();
-    socketRef.current = s;
-    setSocket(s);
-
-    s.emit(
-      "join-room",
-      { code: roomCode, name: storedName || "Anonymous" },
-      (res: {
-        ok?: boolean; error?: string; rejoin?: boolean;
-        status?: string; roundIndex?: number; totalRounds?: number;
-        mediaUrl?: string; mediaType?: "image" | "video";
-        timerSeconds?: number; timerEndsAt?: number | null;
-        alreadySubmitted?: boolean; lastRoundResultsPayload?: unknown;
-      }) => {
-        if (res.error) {
-          alert(res.error);
-          router.push("/");
-          return;
-        }
-        if (!res.rejoin) return;
-
-        // Restore state after refresh
-        if (res.roundIndex != null) setRoundIndex(res.roundIndex);
-        if (res.totalRounds != null) setTotalRounds(res.totalRounds);
-        if (res.mediaUrl) { setMediaUrl(res.mediaUrl); setMediaType(res.mediaType ?? "image"); }
-        if (res.timerSeconds != null) setTimerSeconds(res.timerSeconds);
-        if (res.alreadySubmitted) setSubmitted(true);
-
-        if (res.status === "round_active") {
-          setStatus("round_active");
-          if (res.timerSeconds && res.timerSeconds > 0 && res.timerEndsAt) {
-            const remaining = Math.max(0, Math.round((res.timerEndsAt - Date.now()) / 1000));
-            setTimeLeft(remaining);
-            if (remaining > 0) {
-              timerRef.current = setInterval(() => {
-                setTimeLeft((t) => { if (t <= 1) { clearTimer(); return 0; } return t - 1; });
-              }, 1000);
-            }
-          }
-        } else if (res.status === "round_results" && res.lastRoundResultsPayload) {
-          handleRoundResults(res.lastRoundResultsPayload as RoundResultsPayload);
-        } else {
-          setStatus("lobby");
-        }
-      }
+  if (closed || kicked || joinError) {
+    return (
+      <Message
+        title={closed ? "Spillet er avsluttet" : kicked ? "Du ble fjernet fra rommet" : "Kom ikke inn"}
+        body={closed ? "Verten stengte rommet." : kicked ? "Verten tok deg ut av spillet." : joinError}
+        action={{ label: "Til forsiden", href: `/?code=${closed ? "" : code}` }}
+      />
     );
+  }
 
-    s.on("round-start", (data: { roundIndex: number; totalRounds: number; mediaUrl: string; mediaType: "image" | "video"; timerSeconds: number }) => {
-      clearTimer();
-      if (roundCountdownRef.current) { clearInterval(roundCountdownRef.current); roundCountdownRef.current = null; }
+  if (!state) return <Message title="Kobler til…" body={`Rom ${code}`} />;
 
-      setMediaUrl(data.mediaUrl);
-      setMediaType(data.mediaType);
-      setRoundIndex(data.roundIndex);
-      setTotalRounds(data.totalRounds);
-      setTimerSeconds(data.timerSeconds);
-      setSubmitted(false);
-      setGuessLat(null);
-      setGuessLng(null);
-      setGuessYear(new Date().getFullYear());
-      setGuessMonth(1);
-      setMapOpen(false);
-      setMyResult(null);
+  return (
+    <>
+      {!connected && (
+        <div className="fixed top-0 inset-x-0 z-[3000] bg-amber-600 text-white text-sm font-semibold text-center py-1.5">
+          Mistet forbindelsen – kobler til igjen…
+        </div>
+      )}
+      {state.status === "lobby" && <Lobby state={state} onLeave={leave} />}
+      {state.status === "round_active" && <ActiveRound key={state.round} state={state} room={room} />}
+      {state.status === "round_results" && <RevealView key={state.round} state={state} />}
+      {state.status === "finished" && state.final && (
+        <main className="page-transition flex flex-col items-center min-h-dvh px-4 py-10 gap-6 max-w-lg mx-auto w-full">
+          <h1 className="text-4xl font-black text-white">Sluttresultat</h1>
+          <FinalStandings rows={state.final} meId={state.you?.id} />
+          <p className="text-slate-400 text-sm animate-pulse text-center">Venter på at verten starter et nytt spill…</p>
+          <button onClick={leave} className="text-slate-400 underline text-sm">Forlat rommet</button>
+        </main>
+      )}
+    </>
+  );
+}
 
-      const START = 3;
-      setRoundCountdown(START);
-      setStatus("countdown");
-      let c = START;
-      roundCountdownRef.current = setInterval(() => {
-        c -= 1;
-        if (c <= 0) {
-          clearInterval(roundCountdownRef.current!);
-          roundCountdownRef.current = null;
-          setStatus("round_active");
-          if (data.timerSeconds > 0) {
-            setTimeLeft(data.timerSeconds);
-            timerRef.current = setInterval(() => {
-              setTimeLeft((t) => { if (t <= 1) { clearTimer(); return 0; } return t - 1; });
-            }, 1000);
-          }
-        } else {
-          setRoundCountdown(c);
-        }
-      }, 1000);
-    });
+function Message({ title, body, action }: { title: string; body: string; action?: { label: string; href: string } }) {
+  return (
+    <main className="page-transition flex flex-col items-center justify-center min-h-dvh gap-4 px-4 text-center">
+      <h1 className="text-3xl font-black text-white">{title}</h1>
+      <p className="text-slate-400">{body}</p>
+      {action && (
+        <a href={action.href} className="bg-blue-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-blue-500 transition-colors">
+          {action.label}
+        </a>
+      )}
+    </main>
+  );
+}
 
-    function handleRoundResults(data: RoundResultsPayload) {
-      clearTimer();
-      const prev = new Map<string, number>();
-      roundResultsRef.current.forEach((r, i) => prev.set(r.playerId, i + 1));
-      prevRankingsRef.current = prev;
-      roundResultsRef.current = data.results;
-      setRoundResults(data.results);
-      setCorrectLat(data.correctLat);
-      setCorrectLng(data.correctLng);
-      setCorrectYear(data.correctYear);
-      setCorrectMonth(data.correctMonth);
-      setIsLastRound(data.isLastRound);
-      setStatus("round_results");
-      setResultsTab("personal");
-      const me = data.results.find((r) => r.playerId === socketRef.current?.id);
-      setMyResult(me || null);
-    }
+function Lobby({ state, onLeave }: { state: RoomState; onLeave: () => void }) {
+  return (
+    <main className="page-transition flex flex-col items-center justify-center min-h-dvh gap-6 px-4">
+      <div className="text-center">
+        <p className="text-slate-400 mb-1">Du er med som</p>
+        <h1 className="text-4xl font-black text-white mb-2">{state.you?.name}</h1>
+        <p className="text-slate-400">
+          Rom <span className="font-mono text-yellow-400 font-bold text-xl">{state.code}</span>
+        </p>
+      </div>
+      <div className="w-full max-w-sm flex flex-col gap-2">
+        <p className="text-slate-400 text-sm text-center uppercase tracking-wide font-semibold">
+          {state.players.length} {state.players.length === 1 ? "spiller" : "spillere"}
+        </p>
+        <div className="flex flex-wrap gap-2 justify-center">
+          {state.players.map((p) => (
+            <span
+              key={p.id}
+              className={`px-4 py-2 rounded-xl font-bold text-sm ${p.id === state.you?.id ? "bg-blue-600 text-white" : "bg-slate-700 text-slate-200"} ${p.connected ? "" : "opacity-40"}`}
+            >
+              {p.name}
+            </span>
+          ))}
+        </div>
+      </div>
+      <p className="text-slate-400 animate-pulse">Venter på at verten starter…</p>
+      <button onClick={onLeave} className="text-slate-500 underline text-sm">Forlat rommet</button>
+    </main>
+  );
+}
 
-    s.on("round-results", handleRoundResults);
+function ActiveRound({ state, room }: { state: RoomState; room: Room }) {
+  useTicker(true);
+  const now = room.serverNow();
+  if (state.startsAt && now < state.startsAt) {
+    return (
+      <main className="h-dvh">
+        <Countdown round={state.round} secondsLeft={Math.ceil((state.startsAt - now) / 1000)} />
+        {/* Start loading the photo during the countdown. */}
+        {state.media?.type === "image" && <link rel="preload" as="image" href={state.media.url} />}
+      </main>
+    );
+  }
+  return <GuessView state={state} room={room} now={now} />;
+}
 
-    s.on("game-over", (data: { rankings: Array<{ id: string; name: string; totalScore: number }> }) => {
-      clearTimer();
-      sessionStorage.setItem("finalRankings", JSON.stringify(data.rankings));
-      router.push(`/results/${roomCode}`);
-    });
+function GuessView({ state, room, now }: { state: RoomState; room: Room; now: number }) {
+  const [lo, hi] = state.yearRange;
+  const sent = state.you?.guess ?? null;
+  const [lat, setLat] = useState<number | null>(sent?.lat ?? null);
+  const [lng, setLng] = useState<number | null>(sent?.lng ?? null);
+  const [year, setYear] = useState(sent?.year ?? Math.round((lo + hi) / 2));
+  const [month, setMonth] = useState(sent?.month ?? 6);
+  const [touched, setTouched] = useState(false);
+  const [tab, setTab] = useState<"photo" | "map">("photo");
+  const [zoomed, setZoomed] = useState(false);
+  const [hint, setHint] = useState("");
+  const [sending, setSending] = useState(false);
+  const { emit } = room;
 
-    s.on("player-joined", ({ players }: { players: { id: string; name: string }[] }) => {
-      setLobbyPlayers(players);
-    });
+  // Keep the server up to date, so a pin counts even if time runs out before "Send".
+  const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (!touched || sent) return;
+    if (draftTimer.current) clearTimeout(draftTimer.current);
+    draftTimer.current = setTimeout(() => emit("player:draft", { lat, lng, year, month } satisfies Guess), 300);
+  }, [lat, lng, year, month, touched, sent, emit]);
 
-    s.on("all-guesses-in", () => {
-      setTimeLeft((t) => (t > 3 ? 3 : t));
-    });
+  const secondsLeft = state.endsAt ? Math.max(0, Math.ceil((state.endsAt - now) / 1000)) : null;
+  const waitingFor = state.players.filter((p) => p.connected && !p.hasGuessed).length;
+  const myColor = state.you ? playerColor(state.you.id) : undefined;
 
-    s.on("admin-disconnected", () => {
-      clearTimer();
-      setStatus("disconnected");
-    });
-
-    return () => {
-      clearTimer();
-      if (roundCountdownRef.current) clearInterval(roundCountdownRef.current);
-      s.disconnect();
+  function edit<T>(setter: (v: T) => void) {
+    return (v: T) => {
+      setter(v);
+      setTouched(true);
     };
-  }, [roomCode, router, clearTimer]);
-
-  function submitGuess() {
-    if (!socket || submitted) return;
-    setSubmitted(true);
-    socket.emit("submit-guess", {
-      lat: guessLat ?? 0,
-      lng: guessLng ?? 0,
-      year: guessYear,
-      month: guessMonth,
-    });
   }
 
-  // Auto-submit on timer expiry
-  useEffect(() => {
-    if (timeLeft === 0 && status === "round_active" && timerSeconds > 0 && !submitted) {
-      submitGuess();
+  async function send(withoutPin = false) {
+    if (lat === null && !withoutPin) {
+      setTab("map");
+      setHint("Trykk på kartet der du tror bildet er tatt");
+      return;
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [timeLeft]);
-
-  if (status === "lobby") {
-    return (
-      <main className="page-transition flex flex-col items-center justify-center min-h-screen gap-6 px-4">
-        <div className="text-center">
-          <h1 className="text-4xl font-black text-white mb-2">Venter på admin...</h1>
-          <p className="text-slate-400">Rom: <span className="font-mono text-yellow-400 font-bold text-xl">{roomCode}</span></p>
-          {playerName && <p className="text-slate-400 mt-1">Du: <span className="text-white font-semibold">{playerName}</span></p>}
-        </div>
-
-        {lobbyPlayers.length > 0 && (
-          <div className="w-full max-w-sm flex flex-col gap-2">
-            <p className="text-slate-400 text-sm text-center uppercase tracking-wide font-semibold">
-              {lobbyPlayers.length} spiller{lobbyPlayers.length !== 1 ? "e" : ""} med
-            </p>
-            <div className="flex flex-wrap gap-2 justify-center">
-              {lobbyPlayers.map((p) => (
-                <span
-                  key={p.id}
-                  className={`px-4 py-2 rounded-xl font-bold text-sm ${
-                    p.name === playerName
-                      ? "bg-blue-600 text-white"
-                      : "bg-slate-700 text-slate-200"
-                  }`}
-                >
-                  {p.name}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div className="flex gap-3 animate-pulse">
-          <div className="w-3 h-3 rounded-full bg-blue-500"></div>
-          <div className="w-3 h-3 rounded-full bg-blue-500"></div>
-          <div className="w-3 h-3 rounded-full bg-blue-500"></div>
-        </div>
-      </main>
-    );
-  }
-
-  if (status === "disconnected") {
-    return (
-      <main className="page-transition flex flex-col items-center justify-center min-h-screen gap-4 px-4">
-        <h1 className="text-3xl font-black text-red-400">Admin koblet fra</h1>
-        <p className="text-slate-400">Spillverten forlot økten.</p>
-        <a href="/" className="bg-blue-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-blue-500 transition-colors">Tilbake til start</a>
-      </main>
-    );
-  }
-
-  // ── Round countdown screen ─────────────────────────────────────────────────
-  if (status === "countdown") {
-    return (
-      <main className="page-transition flex flex-col items-center justify-center h-dvh bg-slate-900 gap-4">
-        <div className="text-slate-400 text-lg font-semibold uppercase tracking-widest">
-          Runde {roundIndex + 1} starter om
-        </div>
-        <div
-          key={roundCountdown}
-          className="page-transition"
-          style={{ fontSize: "10rem", lineHeight: 1 }}
-        >
-          {roundCountdown === 3 ? "3" : roundCountdown === 2 ? "✌️" : "🤫"}
-        </div>
-      </main>
-    );
-  }
-
-  // ── Unified round results (map + tabs) ────────────────────────────────────
-  if (status === "round_results") {
-    const myRankResults = roundResults.findIndex((r) => r.playerId === socket?.id) + 1;
-    return (
-      <main className="page-transition flex flex-col h-dvh bg-slate-900 overflow-hidden">
-        {/* Header with tab toggle */}
-        <div className="shrink-0 bg-slate-800 border-b border-slate-700 px-4 py-3 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="text-slate-400 text-xs">Runde {roundIndex + 1} / {totalRounds}</div>
-            {myResult && <div className="text-yellow-400 font-black text-lg leading-tight">+{myResult.roundScore.total} pts · #{myRankResults}</div>}
-          </div>
-          <div className="flex bg-slate-700 rounded-lg p-0.5 shrink-0">
-            <button
-              onClick={() => setResultsTab("personal")}
-              className={`px-3 py-1.5 rounded-md text-sm font-bold transition-colors ${resultsTab === "personal" ? "bg-white text-slate-900" : "text-slate-400"}`}
-            >
-              Mitt resultat
-            </button>
-            <button
-              onClick={() => setResultsTab("leaderboard")}
-              className={`px-3 py-1.5 rounded-md text-sm font-bold transition-colors ${resultsTab === "leaderboard" ? "bg-white text-slate-900" : "text-slate-400"}`}
-            >
-              Leaderboard
-            </button>
-          </div>
-        </div>
-
-        {/* Map — shows both guess pin and correct pin */}
-        <div className="shrink-0 h-52 border-b border-slate-700">
-          <GameMap
-            guessLat={myResult?.roundScore.guessLat ?? null}
-            guessLng={myResult?.roundScore.guessLng ?? null}
-            correctLat={correctLat}
-            correctLng={correctLng}
-            onPick={() => {}}
-            disabled
-            autoFit
-          />
-        </div>
-
-        {/* Tab content */}
-        <div
-          className={`flex-1 overflow-y-auto p-4 flex flex-col gap-3 ${
-            resultsTab === "leaderboard" ? "bg-linear-to-br from-slate-900 via-indigo-950 to-slate-900" : ""
-          }`}
-        >
-          {resultsTab === "personal" ? (
-            myResult ? (
-              <>
-                <div className="bg-slate-800 rounded-xl overflow-hidden">
-                  <div className="flex items-center px-4 py-3 gap-4 border-b border-slate-700">
-                    <span className="text-xl shrink-0">📍</span>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-slate-400 text-xs uppercase tracking-wide mb-0.5">Sted</div>
-                      <div className="text-white font-semibold">
-                        {myResult.roundScore.guessLat == null ? "Ingen pin satt"
-                          : myResult.roundScore.distanceKm < 1 ? "Perfekt!"
-                          : `${myResult.roundScore.distanceKm} km unna`}
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="text-yellow-400 font-black text-xl">{myResult.roundScore.locationScore}</div>
-                      <div className="text-slate-500 text-xs">/ 5000</div>
-                    </div>
-                  </div>
-                  <div className="flex items-center px-4 py-3 gap-4 border-b border-slate-700">
-                    <span className="text-xl shrink-0">📅</span>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-slate-400 text-xs uppercase tracking-wide mb-0.5">År</div>
-                      <div className="flex gap-4">
-                        <div>
-                          <div className="text-slate-500 text-xs">Gjettet</div>
-                          <div className={`font-black text-lg font-mono ${myResult.roundScore.guessYear === correctYear ? "text-green-400" : "text-white"}`}>{myResult.roundScore.guessYear ?? "—"}</div>
-                        </div>
-                        {correctYear != null && (
-                          <div>
-                            <div className="text-slate-500 text-xs">Riktig</div>
-                            <div className="font-black text-lg font-mono text-green-400">{correctYear}</div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="text-yellow-400 font-black text-xl">{myResult.roundScore.yearScore}</div>
-                      <div className="text-slate-500 text-xs">/ 2500</div>
-                    </div>
-                  </div>
-                  <div className="flex items-center px-4 py-3 gap-4">
-                    <span className="text-xl shrink-0">🗓️</span>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-slate-400 text-xs uppercase tracking-wide mb-0.5">Måned</div>
-                      <div className="flex gap-4">
-                        <div>
-                          <div className="text-slate-500 text-xs">Gjettet</div>
-                          <div className={`font-black text-lg ${myResult.roundScore.guessMonth === correctMonth ? "text-green-400" : "text-white"}`}>{myResult.roundScore.guessMonth ? MONTHS[myResult.roundScore.guessMonth - 1] : "—"}</div>
-                        </div>
-                        {correctMonth != null && (
-                          <div>
-                            <div className="text-slate-500 text-xs">Riktig</div>
-                            <div className="font-black text-lg text-green-400">{MONTHS[correctMonth - 1]}</div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="text-yellow-400 font-black text-xl">{myResult.roundScore.monthScore}</div>
-                      <div className="text-slate-500 text-xs">/ 500</div>
-                    </div>
-                  </div>
-                </div>
-                <div className="bg-slate-700/40 rounded-xl px-4 py-3 flex items-center justify-end">
-                  <div className="text-right">
-                    <div className="text-slate-400 text-xs">Denne runden</div>
-                    <div className="text-yellow-400 font-black text-2xl">{myResult.roundScore.total} <span className="text-slate-500 font-normal text-base">/ 8000</span></div>
-                  </div>
-                </div>
-              </>
-            ) : (
-              <p className="text-slate-400 text-center mt-8">Ingen svar registrert.</p>
-            )
-          ) : (
-            roundResults.map((r, i) => {
-              const isMe = r.playerId === socket?.id;
-              const prevRank = prevRankingsRef.current.get(r.playerId) ?? null;
-              const delta = prevRank !== null ? prevRank - (i + 1) : null;
-              return (
-                <div key={r.playerId} className={`flex items-center gap-3 rounded-xl px-4 py-3 backdrop-blur-sm ${isMe ? "bg-blue-900/70 border border-blue-500" : "bg-black/50"}`}>
-                  <span className="text-xl w-8 shrink-0 text-center">
-                    {i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : <span className="text-slate-500 font-mono text-sm">#{i + 1}</span>}
-                  </span>
-                  <span className={`font-bold flex-1 truncate ${isMe ? "text-blue-200" : "text-white"}`}>{r.name}{isMe && " (deg)"}</span>
-                  {delta !== null && (
-                    <span className={`text-xs font-bold shrink-0 ${delta > 0 ? "text-green-400" : delta < 0 ? "text-red-400" : "text-slate-500"}`}>
-                      {delta > 0 ? `↑${delta}` : delta < 0 ? `↓${Math.abs(delta)}` : "—"}
-                    </span>
-                  )}
-                  <div className="text-right shrink-0">
-                    <div className={`font-black text-xl ${isMe ? "text-blue-200" : "text-yellow-400"}`}>{r.totalScore}</div>
-                    <div className="text-slate-500 text-xs">+{r.roundScore.total} denne runden</div>
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-
-        <div className="shrink-0 px-4 py-3 text-center border-t border-slate-700">
-          <p className="text-slate-500 text-sm animate-pulse">
-            {isLastRound ? "Venter på at admin viser sluttresultater..." : "Venter på neste runde..."}
-          </p>
-        </div>
-      </main>
-    );
+    setSending(true);
+    const res = await room.request("player:guess", { lat, lng, year, month } satisfies Guess);
+    setSending(false);
+    if (!res.ok) setHint(res.error);
   }
 
   return (
     <main className="flex flex-col h-dvh overflow-hidden">
-      {/* ── HUD header — above the photo, timer fill as background ── */}
-      <div className="shrink-0 relative overflow-hidden">
-        {/* Depleting timer fill — baby blue, behind content */}
-        {timerSeconds > 0 && status === "round_active" && (
+      {/* Header with the timer as a draining bar */}
+      <div className="shrink-0 relative overflow-hidden bg-slate-900">
+        {secondsLeft !== null && state.timerSeconds > 0 && (
           <div
-            className={`absolute inset-0 transition-all duration-1000 ${timeLeft <= 10 ? "bg-red-500" : "bg-sky-400"}`}
-            style={{ width: `${(timeLeft / timerSeconds) * 100}%` }}
+            className={`absolute inset-y-0 left-0 transition-all duration-300 ${secondsLeft <= 10 ? "bg-red-500" : "bg-sky-500"}`}
+            style={{ width: `${Math.min(100, (secondsLeft / state.timerSeconds) * 100)}%` }}
           />
         )}
-        {/* Dark base so unfilled area is visible, content sits on top */}
-        <div className="absolute inset-0 bg-slate-900" style={{ zIndex: -1 }} />
-        <div className="relative flex items-center justify-between px-4 py-3">
-          <span className="text-white font-bold text-sm drop-shadow">Runde {roundIndex + 1} / {totalRounds}</span>
-          {timerSeconds > 0 && status === "round_active" && (
-            <span className={`font-black text-xl tabular-nums drop-shadow ${timeLeft <= 10 ? "text-red-100" : "text-white"}`}>{timeLeft}s</span>
-          )}
-          {submitted && status === "round_active" && (
-            <span className="text-green-300 font-bold text-sm drop-shadow">Svar sendt ✓</span>
-          )}
+        <div className="relative flex items-center justify-between px-4 py-2.5">
+          <span className="text-white font-bold text-sm drop-shadow">Runde {state.round + 1} / {state.totalRounds}</span>
+          {secondsLeft !== null && <span className="font-black text-xl tabular-nums text-white drop-shadow">{secondsLeft}s</span>}
         </div>
       </div>
 
-      {/* ── Media (fills remaining space) ── */}
-      <div key={`round-${roundIndex}`} className="page-transition relative flex-1 min-h-0 bg-black overflow-hidden">
-        {mediaUrl && (
-          mediaType === "image" ? (
-            <img src={mediaUrl} alt="Guess this" className="absolute inset-0 w-full h-full object-contain" />
+      {/* Photo / map switch */}
+      <div className="shrink-0 grid grid-cols-2 gap-1 p-1 bg-slate-800">
+        {(["photo", "map"] as const).map((t) => (
+          <button
+            key={t}
+            onClick={() => { setTab(t); setHint(""); }}
+            className={`py-2 rounded-lg font-black text-sm tracking-wide transition-colors ${tab === t ? "bg-white text-slate-900" : "text-slate-300"}`}
+          >
+            {t === "photo" ? "📷 BILDE" : <>🗺️ KART {lat !== null && <span className="text-green-500">●</span>}</>}
+          </button>
+        ))}
+      </div>
+
+      <div className="relative flex-1 min-h-0 bg-black">
+        {tab === "photo" && state.media && (
+          state.media.type === "image" ? (
+            <img
+              src={state.media.url}
+              alt="Hvor og når er dette tatt?"
+              onClick={() => setZoomed(true)}
+              className="absolute inset-0 w-full h-full object-contain cursor-zoom-in"
+            />
           ) : (
-            <video src={mediaUrl} className="absolute inset-0 w-full h-full object-contain" autoPlay loop muted playsInline />
+            <video src={state.media.url} className="absolute inset-0 w-full h-full object-contain" autoPlay loop muted playsInline controls />
           )
         )}
-
-        {/* Map overlay — sits on top of the image, anchored to bottom of media area */}
-        {mapOpen && (
-          <div className="absolute inset-x-0 bottom-0 h-56 z-20 border-t border-slate-600/80">
-            <GameMap
-              guessLat={guessLat}
-              guessLng={guessLng}
-              correctLat={null}
-              correctLng={null}
-              onPick={(lat, lng) => {
-                if (status === "round_active" && !submitted) {
-                  setGuessLat(lat);
-                  setGuessLng(lng);
-                }
-              }}
-              disabled={status !== "round_active" || submitted}
-            />
+        {tab === "photo" && state.media?.type === "image" && (
+          <span className="absolute bottom-2 right-2 bg-black/60 text-white text-xs px-2 py-1 rounded-md pointer-events-none">Trykk for å zoome</span>
+        )}
+        {/* The map stays mounted so zoom and position survive switching tabs. */}
+        <div className={`absolute inset-0 ${tab === "map" ? "" : "invisible"}`}>
+          <PickMap
+            lat={lat}
+            lng={lng}
+            visible={tab === "map"}
+            disabled={Boolean(sent)}
+            color={myColor}
+            onPick={(a, b) => {
+              setLat(a);
+              setLng(b);
+              setTouched(true);
+              setHint("");
+            }}
+          />
+        </div>
+        {hint && (
+          <div className="absolute bottom-8 inset-x-2 z-[1000] bg-blue-600 text-white text-sm font-semibold text-center rounded-lg px-3 py-2 shadow-lg">
+            {hint}
           </div>
         )}
       </div>
 
-      {/* ── Bottom panel (fixed height, never scrolls the page) ── */}
-      <div className="shrink-0 bg-slate-900 border-t border-slate-700">
-        {/* Map toggle row */}
-        <div className="flex items-center justify-between px-4 py-2 border-b border-slate-700/60">
-          <button
-            onClick={() => setMapOpen((v) => !v)}
-            className="flex items-center gap-2 text-white text-base font-black tracking-widest transition-colors"
-          >
-            <span>🗺️</span>
-            <span>{mapOpen ? "SKJUL KART" : "VIS KART"}</span>
-            {guessLat != null && status === "round_active" && (
-              <span className="text-green-400 text-xs">📍</span>
-            )}
-          </button>
-        </div>
-
-        {/* Year + Month + Submit */}
-        {status === "round_active" && (
-          <div className="flex flex-col gap-2 px-4 py-3">
-            <div className="flex gap-2">
-              <div className="flex flex-col gap-1 flex-1">
-                <label className="text-xs text-slate-400 font-semibold uppercase tracking-wide">År</label>
-                <input
-                  type="number"
-                  value={guessYear}
-                  onChange={(e) => setGuessYear(Number(e.target.value))}
-                  disabled={submitted}
-                  min={1800}
-                  max={new Date().getFullYear()}
-                  className="bg-slate-800 border border-slate-600 rounded-lg px-3 py-2 text-white text-base focus:outline-none focus:border-blue-500 disabled:opacity-50 w-full"
-                />
-              </div>
-              <div className="flex flex-col gap-1 flex-1">
-                <label className="text-xs text-slate-400 font-semibold uppercase tracking-wide">Måned</label>
-                <select
-                  value={guessMonth}
-                  onChange={(e) => setGuessMonth(Number(e.target.value))}
-                  disabled={submitted}
-                  className="bg-slate-800 border border-slate-600 rounded-lg px-3 py-2 text-white text-base focus:outline-none focus:border-blue-500 disabled:opacity-50 w-full"
-                >
-                  {MONTHS.map((m, i) => (
-                    <option key={i} value={i + 1}>{m}</option>
-                  ))}
-                </select>
-              </div>
+      <div className="shrink-0 bg-slate-900 border-t border-slate-700 px-4 py-3 flex flex-col gap-3">
+        {sent ? (
+          <div className="text-center py-2">
+            <div className="text-green-400 font-black text-lg">Svar sendt ✓</div>
+            <div className="text-slate-400 text-sm">
+              {waitingFor > 0 ? `Venter på ${waitingFor} ${waitingFor === 1 ? "spiller" : "spillere"}…` : "Alle har svart!"}
             </div>
-            <button
-              onClick={submitGuess}
-              disabled={submitted}
-              className="bg-blue-600 hover:bg-blue-500 disabled:bg-slate-700 disabled:text-slate-500 text-white font-black text-lg rounded-xl py-3 transition-colors"
-            >
-              {submitted ? "Svar sendt ✓" : "Send svar"}
-            </button>
           </div>
+        ) : (
+          <>
+            <YearPicker value={year} onChange={edit(setYear)} range={state.yearRange} />
+            <MonthPicker value={month} onChange={edit(setMonth)} />
+            <div className="flex gap-2">
+              <button
+                onClick={() => send()}
+                disabled={sending}
+                className="flex-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-black text-lg rounded-xl py-3 transition-colors"
+              >
+                {lat === null ? "Velg sted på kartet" : "Send svar"}
+              </button>
+              {lat === null && tab === "map" && (
+                <button onClick={() => send(true)} disabled={sending} className="px-3 text-slate-400 text-sm underline">
+                  Send uten sted
+                </button>
+              )}
+            </div>
+          </>
         )}
+      </div>
 
+      {zoomed && state.media && (
+        <div className="fixed inset-0 z-[2000] bg-black overflow-auto" onClick={() => setZoomed(false)}>
+          <img src={state.media.url} alt="" className="min-w-full min-h-full object-contain" />
+          <button className="fixed top-3 right-3 bg-black/70 text-white rounded-full w-10 h-10 text-xl" aria-label="Lukk">✕</button>
+        </div>
+      )}
+    </main>
+  );
+}
+
+function RevealView({ state }: { state: RoomState }) {
+  const [tab, setTab] = useState<"me" | "board">("me");
+  const reveal = state.reveal;
+  if (!reveal) return null;
+  const meId = state.you?.id;
+  const myRow = reveal.rows.find((r) => r.playerId === meId);
+  const myRank = reveal.rows.findIndex((r) => r.playerId === meId) + 1;
+  const { correct } = reveal;
+
+  return (
+    <main className="page-transition flex flex-col h-dvh overflow-hidden">
+      <div className="shrink-0 bg-slate-800 border-b border-slate-700 px-4 py-3 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-slate-400 text-xs">Runde {state.round + 1} / {state.totalRounds}</div>
+          {myRow && (
+            <div className="text-yellow-400 font-black text-lg leading-tight whitespace-nowrap">
+              +{points(myRow.score.total)} <span className="text-slate-400 font-semibold text-sm">· nr. {myRank}</span>
+            </div>
+          )}
+        </div>
+        <div className="flex bg-slate-700 rounded-lg p-0.5 shrink-0">
+          {(["me", "board"] as const).map((t) => (
+            <button
+              key={t}
+              onClick={() => setTab(t)}
+              className={`px-3 py-1.5 rounded-md text-sm font-bold transition-colors ${tab === t ? "bg-white text-slate-900" : "text-slate-400"}`}
+            >
+              {t === "me" ? "Mitt resultat" : "Poengtavle"}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="shrink-0 h-[38dvh] border-b border-slate-700">
+        <ResultMap
+          answer={correct.lat !== null && correct.lng !== null ? { lat: correct.lat, lng: correct.lng } : null}
+          guesses={reveal.rows.flatMap((r) =>
+            r.score.guess?.lat != null && r.score.guess.lng != null
+              ? [{ id: r.playerId, name: r.name, lat: r.score.guess.lat, lng: r.score.guess.lng, color: playerColor(r.playerId), me: r.playerId === meId }]
+              : [],
+          )}
+        />
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-4">
+        {tab === "me" ? (
+          myRow ? <MyRound score={myRow.score} correct={correct} /> : <p className="text-slate-400 text-center mt-8">Du var ikke med denne runden.</p>
+        ) : (
+          <RoundStandings rows={reveal.rows} meId={meId} />
+        )}
+      </div>
+
+      <div className="shrink-0 px-4 py-3 text-center border-t border-slate-700">
+        <p className="text-slate-500 text-sm animate-pulse">
+          {reveal.isLastRound ? "Venter på sluttresultatet…" : "Venter på neste runde…"}
+        </p>
       </div>
     </main>
   );

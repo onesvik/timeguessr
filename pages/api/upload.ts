@@ -1,62 +1,57 @@
-import type { NextApiRequest, NextApiResponse } from "next";
-import formidable from "formidable";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { randomUUID } from "crypto";
+import formidable from "formidable";
+import type { NextApiRequest, NextApiResponse } from "next";
+import type { MediaItem } from "@/lib/protocol";
+import { requireHost } from "@/server/auth";
+import { cleanImage, mediaKind, publicUrl, readPhotoFacts, UPLOADS_DIR } from "@/server/media";
 
-export const config = {
-  api: { bodyParser: false },
-};
+export const config = { api: { bodyParser: false } };
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== "POST") return res.status(405).end();
+  if (!requireHost(req, res)) return;
 
-  // If ?preset=slug, save into public/presets/<slug>/ keeping original filename
-  const presetSlug = typeof req.query.preset === "string" ? req.query.preset : null;
+  const form = formidable({ uploadDir: os.tmpdir(), maxFileSize: 300 * 1024 * 1024, multiples: true });
+  let files: formidable.File[];
+  try {
+    const [, parsed] = await form.parse(req);
+    files = parsed.file ?? [];
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "Opplasting feilet" });
+  }
 
-  const destDir = presetSlug
-    ? path.join(process.cwd(), "public", "presets", presetSlug)
-    : path.join(process.cwd(), "public", "uploads");
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  const items: MediaItem[] = [];
+  const skipped: string[] = [];
 
-  if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
-
-  const form = formidable({
-    uploadDir: destDir,
-    keepExtensions: true,
-    maxFileSize: 200 * 1024 * 1024,
-    filename: () => randomUUID(),
-  });
-
-  form.parse(req, (err, _fields, files) => {
-    if (err) return res.status(500).json({ error: err.message });
-
-    const fileArray = Array.isArray(files.file) ? files.file : [files.file];
-    const file = fileArray[0];
-    if (!file) return res.status(400).json({ error: "No file uploaded" });
-
-    const originalName = file.originalFilename || "upload";
-    const ext = path.extname(originalName);
-
-    let finalName: string;
-    let finalPath: string;
-
-    if (presetSlug) {
-      // Keep original filename in preset folders (user controls naming)
-      finalName = originalName;
-      finalPath = path.join(destDir, finalName);
-      // If a file with this name already exists, overwrite it
-      if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
-    } else {
-      finalName = `${randomUUID()}${ext}`;
-      finalPath = path.join(destDir, finalName);
+  for (const file of files) {
+    const label = file.originalFilename || "upload";
+    const kind = mediaKind(label);
+    try {
+      if (kind === "image") {
+        const original = await fs.promises.readFile(file.filepath);
+        const facts = await readPhotoFacts(original);
+        const { buffer, ext } = await cleanImage(original, label);
+        const dest = path.join(UPLOADS_DIR, randomUUID() + ext);
+        await fs.promises.writeFile(dest, buffer);
+        items.push({ id: randomUUID(), url: publicUrl(dest), label, type: "image", ...facts });
+      } else if (kind === "video") {
+        const dest = path.join(UPLOADS_DIR, randomUUID() + path.extname(label).toLowerCase());
+        await fs.promises.copyFile(file.filepath, dest);
+        items.push({ id: randomUUID(), url: publicUrl(dest), label, type: "video", lat: null, lng: null, year: null, month: null });
+      } else {
+        skipped.push(label);
+      }
+    } catch (err) {
+      console.error("[upload]", err);
+      skipped.push(label);
+    } finally {
+      fs.promises.unlink(file.filepath).catch(() => {});
     }
+  }
 
-    fs.renameSync(file.filepath, finalPath);
-
-    const url = presetSlug
-      ? `/presets/${presetSlug}/${finalName}`
-      : `/uploads/${finalName}`;
-
-    res.json({ id: finalName, filename: originalName, url });
-  });
+  res.json({ items, skipped });
 }
